@@ -1,0 +1,22 @@
+[package]
+name = "claudio"
+version = "1.0.0"
+edition = "2021"
+description = "Claude Code that opens and closes instantly"
+repository = "https://github.com/Gianni135/claudio"
+publish = false
+
+[dependencies]
+regex = { version = "1", default-features = false, features = ["std", "perf"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -4,15 +4,17 @@
 open  = from launch until the prompt screen is drawn
 close = from the second Ctrl-C until the process has exited (your shell is back)
 
-Usage: python3 bench.py [runs]     (default 10; runs in the current folder)
+Usage: cargo build --release && python3 bench.py [runs]     (default 10; runs in the current folder)
+Set CLAUDIO_BIN to benchmark another claudio binary.
 """
 import os, pty, time, select, struct, fcntl, termios, statistics, sys
 
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 10
-CLAUDIO = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'claudio.py')
+CLAUDIO = os.environ.get('CLAUDIO_BIN') or \
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), 'target', 'release', 'claudio')
 CMDS = {
     'claude':  ['claude', '--dangerously-skip-permissions'],
-    'claudio': [sys.executable, '-I', '-S', CLAUDIO, '--dangerously-skip-permissions'],
+    'claudio': [CLAUDIO, '--dangerously-skip-permissions'],
 }
 
 
