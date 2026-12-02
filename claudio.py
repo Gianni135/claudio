@@ -9,7 +9,7 @@ After that it is a transparent pass-through.
 
 Set CLAUDIO_OFF=1 to bypass the trick (plain exec of claude).
 """
-import os, sys, re, time, json, select, signal, termios, tty, fcntl, struct, hashlib, random, unicodedata, errno
+import os, sys, re, time, json, select, signal, termios, tty, fcntl, struct, hashlib, random, unicodedata
 
 ARGS = sys.argv[1:]
 CACHE = os.path.expanduser('~/.cache/claudio')
@@ -866,7 +866,7 @@ def main():
             break
 
     if child_status is None:
-        proxy(mfd, pid, old, snapshot, rows, cols, items if wait_marker_after_switch else [], st)
+        proxy(mfd, pid, old, snapshot, rows, cols, items if wait_marker_after_switch else [], st, last_ctrl_c)
     else:
         restore_tty()
         sys.exit(os.waitstatus_to_exitcode(child_status))
@@ -894,16 +894,20 @@ def resume_hint(pid):
 
 
 MODE_RE = re.compile(rb'\x1b\[\?(1000|1002|1003|1006|1004|2004|1049)([hl])')
+# "Press Ctrl-C again to exit": claude may skip unchanged cells with cursor moves instead of spaces
+QUIT_RE = re.compile(rb'again(?: |\x1b\[\d*[CG])+to(?: |\x1b\[\d*[CG])+exit')
 
 
-def proxy(mfd, pid, old, snapshot, rows, cols, pending, st):
-    """Transparent pass-through once the real claude is on screen."""
+def proxy(mfd, pid, old, snapshot, rows, cols, pending, st, fake_ctrl_c=0.0):
+    """Transparent pass-through once the real claude is on screen.
+    fake_ctrl_c: when a Ctrl-C was last swallowed by the fake screen (the first half of a double press)."""
     modes = {}
     for m, v in MODE_RE.findall(snapshot or b''):
         modes[m] = (v == b'h')
     recent_out = bytearray()   # tail of claude output (to see "Press Ctrl-C again to exit")
     line = []                  # what is being typed on the prompt line (to spot /exit)
     quit_t = 0.0               # when the user did something that quits claude
+    ctrl_t = 0.0               # last Ctrl-C / Ctrl-D
     saved = snapshot is None
     pend_buf = bytearray()
     next_send = 0.0
@@ -1009,8 +1013,16 @@ def proxy(mfd, pid, old, snapshot, rows, cols, pending, st):
                 wr_fd(mfd, d)
                 # notice quitting: 2nd Ctrl-C / Ctrl-D, or /exit, /quit (also autocompleted from a prefix)
                 if d in (b'\x03', b'\x04'):
-                    if b'again to exit' in recent_out:
+                    if now - fake_ctrl_c < 1.5:
+                        # the first press went to the fake screen, so claude has seen only one: press again
+                        fake_ctrl_c = 0.0
+                        time.sleep(0.3)
+                        wr_fd(mfd, d)
+                        quit_t = now = time.monotonic()
+                    # a fast double press can beat claude's "again to exit" hint to the screen
+                    elif QUIT_RE.search(recent_out) or now - ctrl_t < 1.0:
                         quit_t = now
+                    ctrl_t = now
                     line.clear()
                 elif d == b'\r':
                     cmd = ''.join(line).strip()

@@ -408,6 +408,10 @@ def plain(b):
     return CUF_RE.sub(lambda m: b' ' * min(int(m.group(1) or 1), 512), bytes(b))
 
 
+# "Press Ctrl-C again to exit": claude may also jump to a column (CSI n G) instead of writing a space
+QUIT_RE = re.compile(rb'again(?: |\x1b\[\d*G)+to(?: |\x1b\[\d*G)+exit')
+
+
 # ---------------------------------------------------------------- tiny VT emulator (for analysing a frame)
 CSI_RE = re.compile(r'\x1b\[([\x30-\x3f]*)([\x20-\x2f]*)([\x40-\x7e])')
 OSC_RE = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
@@ -1141,7 +1145,8 @@ def main():
         modes[m] = (v == b'h')
     if dead or exited_t:
         finish(pty, q, modes, None, True, eof=dead)
-    proxy(pty, q, modes, snapshot, rows, cols, items if wait_marker_after_switch else [], st, check_resize)
+    proxy(pty, q, modes, snapshot, rows, cols, items if wait_marker_after_switch else [], st, check_resize,
+          last_ctrl_c)
 
 
 def resume_hint(pid):
@@ -1207,16 +1212,18 @@ def finish(pty, q, modes, held, saved, snapshot=None, rows=0, cols=0, eof=False)
     sys.exit(pty.exit_code())
 
 
-def proxy(pty, q, modes, snapshot, rows, cols, pending, st, check_resize):
-    """Transparent pass-through once the real claude is on screen."""
+def proxy(pty, q, modes, snapshot, rows, cols, pending, st, check_resize, fake_ctrl_c=0.0):
+    """Transparent pass-through once the real claude is on screen.
+    fake_ctrl_c: when a Ctrl-C was last swallowed by the fake screen (the first half of a double press)."""
     recent_out = bytearray()   # tail of claude output (to see "Press Ctrl-C again to exit")
     line = []                  # what is being typed on the prompt line (to spot /exit)
     quit_t = 0.0               # when the user did something that quits claude
+    ctrl_t = 0.0               # last Ctrl-C / Ctrl-D
     saved = snapshot is None
     pend_buf = bytearray()
     next_send = 0.0
     last_io = time.monotonic()
-    held = None                # output held back after claude left the alternate screen
+    held = None               # output held back after claude left the alternate screen
     held_t = 0.0
 
     def fast_exit():
@@ -1273,8 +1280,16 @@ def proxy(pty, q, modes, snapshot, rows, cols, pending, st, check_resize):
                 pty.write(d)
                 # notice quitting: 2nd Ctrl-C / Ctrl-D, or /exit, /quit (also autocompleted from a prefix)
                 if d in (b'\x03', b'\x04', b'\x1b[99;5u', b'\x1b[100;5u'):
-                    if b'again to exit' in plain(recent_out):
+                    if now - fake_ctrl_c < 1.5:
+                        # the first press went to the fake screen, so claude has seen only one: press again
+                        fake_ctrl_c = 0.0
+                        time.sleep(0.3)
+                        pty.write(d)
+                        quit_t = now = time.monotonic()
+                    # a fast double press can beat claude's "again to exit" hint to the screen
+                    elif QUIT_RE.search(plain(recent_out)) or now - ctrl_t < 1.0:
                         quit_t = now
+                    ctrl_t = now
                     line.clear()
                 elif d == b'\r':
                     cmd = ''.join(line).strip()
