@@ -5,8 +5,10 @@
 //! terminal. When the real one is ready your keystrokes are replayed into it, and once it has
 //! rendered them the real screen is swapped in with a single write. After that it is a
 //! transparent pass-through, which hands your shell back as soon as Claude starts quitting.
+//! In a new folder the "do you trust this folder" question is answered behind the fake screen.
 //!
-//! Set CLAUDIO_OFF=1 to run plain claude; CLAUDIO_CLAUDE=<path> picks the claude to run.
+//! Set CLAUDIO_OFF=1 to run plain claude; CLAUDIO_CLAUDE=<path> picks the claude to run;
+//! CLAUDIO_ASK_TRUST=1 shows the trust question instead of answering it.
 
 mod common;
 mod session;

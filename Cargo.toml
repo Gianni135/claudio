@@ -1,6 +1,6 @@
 [package]
 name = "claudio"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Claude Code that opens and closes instantly"
 repository = "https://github.com/Gianni135/claudio"

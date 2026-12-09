@@ -107,8 +107,9 @@ pub static QUIT_RE: LazyLock<Regex> =
 static CUF_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?-u)\x1b\[([0-9]*)C"));
 pub static KEEP_RE: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?-u)\x1b\[\?[0-9;]*[hl]|\x1b\[[<>=][0-9;]*[um]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"));
-static ANYSEQ_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?s-u)\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b."));
+static ANYSEQ_RE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"(?s-u)\x1b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+].|\x1b.")
+});
 static RESUME_RE: LazyLock<Regex> = LazyLock::new(|| re(r"(?-u)Resume this session with:|claude --resume [0-9a-f-]+"));
 
 /// Undo cursor-forward moves, so text markers can be found.
@@ -162,6 +163,37 @@ pub fn is_blank(b: &[u8]) -> bool {
     let t = ANYSEQ_RE.replace_all(b, &b""[..]);
     let t = RESUME_RE.replace_all(&t, &b""[..]);
     t.iter().all(|c| b" \r\n\t".contains(c))
+}
+
+/// Just the visible characters: no escape sequences, no control characters, no whitespace.
+/// Robust against however the renderer moves the cursor between words.
+fn squash(b: &[u8]) -> Vec<u8> {
+    ANYSEQ_RE
+        .replace_all(b, &b""[..])
+        .iter()
+        .copied()
+        .filter(|c| *c > b' ' && *c != 0x7f)
+        .collect()
+}
+
+/// The "do you trust this folder" dialog claude shows in a new folder.
+/// None if it isn't on screen, else whether the selected option is the "Yes" one.
+pub fn trust_dialog(b: &[u8]) -> Option<bool> {
+    let s = squash(b);
+    if !(contains(&s, b"trust") && contains(&s, b"No,exit") && contains(&s, b"Entertoconfirm")) {
+        return None;
+    }
+    let sel = "❯".as_bytes();
+    let k = s.windows(sel.len()).rposition(|w| w == sel)? + sel.len();
+    // older versions number the options: "❯ 1. Yes, proceed"
+    let rest = &s[k..];
+    let rest = &rest[rest.iter().take_while(|c| c.is_ascii_digit() || **c == b'.').count()..];
+    Some(rest.starts_with(b"Yes"))
+}
+
+/// Answer yes to the trust dialog instead of showing it (CLAUDIO_ASK_TRUST=1 keeps it).
+pub fn auto_trust() -> bool {
+    std::env::var_os("CLAUDIO_ASK_TRUST").is_none_or(|v| v.is_empty())
 }
 
 pub fn kept_sequences(b: &[u8]) -> Vec<u8> {
@@ -1126,6 +1158,23 @@ mod tests {
         assert!(s.contains(&format!("{ORANGE} ▐▛███▜▌   {GREY}")));
         assert!(s.contains(&format!("{ORANGE}  ▘▘ ▝▝    {GREY}C:\\x")));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn trust() {
+        // Claude Code 2.1.340 in a real pty: words placed with cursor moves, "No" preselected
+        let first = b"\x1b[2GQuick\x1b[8Gsafety\x1b[15Gcheck:\x1b[22GIs\x1b[25Gthis\x1b[30Ga\x1b[32Gproject\r\r\n\
+            \x1b[2G\xe2\x9d\xaf\x1b[4GNo,\x1b[8Gexit\r\r\n\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\r\r\n\r\r\n\
+            \x1b[2GEnter\x1b[8Gto\x1b[11Gconfirm\x1b[19G\xc2\xb7\x1b[21GEsc\x1b[25Gto\x1b[28Gcancel\r\r\n";
+        assert_eq!(trust_dialog(first), Some(false));
+        // after Down: only the two option lines are redrawn
+        let down = b"\x1b(B\x0f\x1b[?2004h\x1b[1D\x1b[4B\r\x1b[1C\x1b[4A \x1b[4GNo, exit\r\x1b[1C\x1b[1B\
+            \x1b[38;5;153m\xe2\x9d\xaf\x1b[4GYes, I trust this folder\x1b[39m\r\r\n";
+        assert_eq!(trust_dialog(&[&first[..], down].concat()), Some(true));
+        // older versions: numbered, "Yes" first
+        let old = "Do you trust the files in this folder?\r\n❯ 1. Yes, proceed\r\n  2. No, exit\r\nEnter to confirm · Esc to exit";
+        assert_eq!(trust_dialog(old.as_bytes()), Some(true));
+        assert_eq!(trust_dialog("❯ Try \"fix the bug\"  ? for shortcuts".as_bytes()), None);
     }
 
     #[test]

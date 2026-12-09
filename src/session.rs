@@ -58,6 +58,37 @@ const VERBS: [&str; 12] = [
     "Caramelizing",
 ];
 
+/// The longest write claude still reads as typing: a longer one is taken as a paste, where Enter
+/// only adds a line instead of sending (measured: up to ~64 bytes still send, Claude Code 2.1.340).
+const TYPED_MAX: usize = 48;
+
+/// The next write that replays what was typed on the fake screen, and how long to wait after it.
+/// Everything goes in one write where possible. An Enter rides along only while the write stays
+/// short enough to read as typing; otherwise it follows on its own after a pause. A lone Esc goes
+/// last, so it can't merge with the next key into an Alt or arrow sequence.
+fn next_replay(items: &mut VecDeque<(Kind, Vec<u8>)>) -> (Vec<u8>, f64) {
+    let mut out: Vec<u8> = Vec::new();
+    let mut entered = false;
+    while let Some((kind, raw)) = items.front() {
+        let short = out.len() + raw.len() <= TYPED_MAX;
+        if *kind == Kind::Enter {
+            if !short && !out.is_empty() {
+                return (out, if entered { 0.15 } else { 0.09 });
+            }
+            entered = true;
+        } else if entered && !short {
+            break; // the Enter already in this write must not turn into a paste
+        }
+        let esc = raw.as_slice() == b"\x1b";
+        out.extend_from_slice(raw);
+        items.pop_front();
+        if esc {
+            return (out, 0.1);
+        }
+    }
+    (out, if entered { 0.15 } else { 0.03 })
+}
+
 pub struct Session<'a, P: Platform> {
     p: &'a mut P,
     ctx: &'a Ctx,
@@ -344,6 +375,10 @@ impl<'a, P: Platform> Session<'a, P> {
         let mut out_since_inject: Vec<u8> = Vec::new();
         let mut after_enter: Vec<u8> = Vec::new();
         let mut after_enter_t: Option<f64> = None;
+        let auto_trust = auto_trust();
+        let mut trust_keys = 0; // keys sent to the trust dialog
+        let mut trust_t = NEVER; // when the last one was sent
+        let mut trusted_at: Option<usize> = None; // where in `buf` claude's output after "Yes" starts
 
         let flushed = loop {
             let evs = self.p.poll(0.05);
@@ -405,14 +440,34 @@ impl<'a, P: Platform> Session<'a, P> {
             }
 
             if !ready {
+                // a new folder: answer "Yes, I trust this folder" behind the fake screen
+                if auto_trust && trusted_at.is_none() && trust_keys < 4 && t - last_out > 0.15 && t - trust_t > 0.3 {
+                    if let Some(yes) = trust_dialog(&buf) {
+                        if yes {
+                            self.p.send(b"\r");
+                            trusted_at = Some(buf.len());
+                            saw_query = false; // the dialog's queries say nothing about the prompt being drawn
+                        } else {
+                            self.p.send(b"\x1b[B"); // Down, towards "Yes"
+                        }
+                        trust_keys += 1;
+                        trust_t = t;
+                    }
+                }
+                // the dialog was drawn inline and is gone once claude enters fullscreen: keep only its modes
+                if let Some(k) = trusted_at.and_then(|from| find_from(&buf, ALT_ON, from)) {
+                    let pre = kept_sequences(&buf[..k]);
+                    buf.splice(..k, pre);
+                    trusted_at = Some(usize::MAX);
+                }
                 if ready_in(&buf) && (saw_query || t - last_out > 0.05) {
                     ready = true;
                     snapshot = Some(buf.clone());
                     inject_started = t;
                     next_send = t;
                 } else if (contains(&buf, ALT_ON) && buf.len() > 300) || buf.len() > 600 {
-                    // something other than the prompt (trust dialog, login, error...): show it now
-                    if t - last_out > 0.8 && t - t0 > 1.2 {
+                    // something other than the prompt (login, error, a dialog...): show it now
+                    if t - last_out > 0.8 && t - t0 > 1.2 && t - trust_t > 3.0 {
                         wait_marker_after_switch = !f.items.is_empty();
                         break self.flush_to_real(&mut buf);
                     }
@@ -425,25 +480,16 @@ impl<'a, P: Platform> Session<'a, P> {
             }
 
             // ready: replay what was typed, then swap once claude has rendered it
-            if let Some(&(_, _)) = f.items.front() {
+            if !f.items.is_empty() {
                 if t >= next_send {
-                    let (kind, mut raw) = f.items.pop_front().unwrap();
-                    if kind == Kind::Text {
-                        while f.items.front().is_some_and(|x| x.0 == Kind::Text) {
-                            raw.extend(f.items.pop_front().unwrap().1);
-                        }
-                    }
+                    let enters = |v: &VecDeque<(Kind, Vec<u8>)>| v.iter().filter(|x| x.0 == Kind::Enter).count();
+                    let before = enters(&f.items);
+                    let (raw, gap) = next_replay(&mut f.items);
                     self.p.send(&raw);
-                    let nxt = f.items.front().map(|x| x.0);
-                    let gap = if kind == Kind::Enter {
+                    if enters(&f.items) < before {
                         after_enter.clear();
                         after_enter_t = Some(t);
-                        0.15
-                    } else if nxt == Some(Kind::Enter) {
-                        0.09
-                    } else {
-                        0.03
-                    };
+                    }
                     next_send = t + gap;
                 }
                 if !f.items.is_empty() {
@@ -629,23 +675,10 @@ impl<'a, P: Platform> Session<'a, P> {
                     }
                 }
             }
-            if pend_go && t >= next_send {
-                if let Some((kind, mut raw)) = pending.pop_front() {
-                    if kind == Kind::Text {
-                        while pending.front().is_some_and(|x| x.0 == Kind::Text) {
-                            raw.extend(pending.pop_front().unwrap().1);
-                        }
-                    }
-                    self.p.send(&raw);
-                    let nxt = pending.front().map(|x| x.0);
-                    next_send = t + if kind == Kind::Enter {
-                        0.15
-                    } else if nxt == Some(Kind::Enter) {
-                        0.09
-                    } else {
-                        0.03
-                    };
-                }
+            if pend_go && t >= next_send && !pending.is_empty() {
+                let (raw, gap) = next_replay(&mut pending);
+                self.p.send(&raw);
+                next_send = t + gap;
             }
             if !saved && t - last_io > 0.3 {
                 saved = true;
@@ -710,5 +743,50 @@ impl<'a, P: Platform> Session<'a, P> {
         }
         let code = self.p.exit_code();
         std::process::exit(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items(s: &[u8]) -> VecDeque<(Kind, Vec<u8>)> {
+        tokenize(s).0.into_iter().collect()
+    }
+
+    #[test]
+    fn replay_in_one_write() {
+        // typing, editing keys and a short Enter: all at once
+        let mut q = items(b"hello wor\x7f\x7f\x7fxyz\x1b[DQ\r");
+        assert_eq!(
+            next_replay(&mut q),
+            (b"hello wor\x7f\x7f\x7fxyz\x1b[DQ\r".to_vec(), 0.15)
+        );
+        assert!(q.is_empty());
+        // two short messages still fit
+        let mut q = items(b"/a\r/b\r");
+        assert_eq!(next_replay(&mut q).0, b"/a\r/b\r");
+        // a long message: the Enter follows on its own after a pause
+        let long = [b"x".repeat(60), b"\r".to_vec()].concat();
+        let mut q = items(&long);
+        assert_eq!(next_replay(&mut q), (b"x".repeat(60), 0.09));
+        assert_eq!(next_replay(&mut q), (b"\r".to_vec(), 0.15));
+        // after a short Enter the write only grows while it still reads as typing
+        let mut q = items(&[b"hi\r".to_vec(), b"y".repeat(60)].concat());
+        assert_eq!(
+            next_replay(&mut q),
+            ([b"hi\r".to_vec(), b"y".repeat(45)].concat(), 0.15)
+        );
+        assert_eq!(next_replay(&mut q).0, b"y".repeat(15));
+        // a lone Esc ends the write
+        let mut q: VecDeque<_> = [
+            (Kind::Text, b"a".to_vec()),
+            (Kind::Key, b"\x1b".to_vec()),
+            (Kind::Text, b"[".to_vec()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(next_replay(&mut q), (b"a\x1b".to_vec(), 0.1));
+        assert_eq!(next_replay(&mut q).0, b"[");
     }
 }

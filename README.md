@@ -21,8 +21,12 @@ the process has exited. Run `cargo build --release && python3 bench.py` to measu
 **Opening.** `claudio` instantly draws a Claude Code screen: an exact copy of the real first frame,
 saved from your last launch in the same folder at the same window size. You can type, and even send
 a message, right away. Meanwhile the real `claude` starts in a hidden pseudo-terminal. When it's
-ready, `claudio` replays your keystrokes into it and swaps in the real screen with a single write.
-From then on everything passes through unchanged.
+ready, `claudio` replays your keystrokes into it, in as few writes as possible, and swaps in the
+real screen with a single write. From then on everything passes through unchanged.
+
+**New folders.** The first time you open Claude in a folder it asks whether you trust it. `claudio`
+answers "Yes, I trust this folder" for you inside the hidden terminal, so you go straight from the
+instant screen to the real one. Set `CLAUDIO_ASK_TRUST=1` to get the question as usual.
 
 **Closing.** On a second Ctrl-C / Ctrl-D, or on `/exit` / `/quit`, you get your shell back as soon
 as Claude restores the screen. `claudio` prints the usual `claude --resume <id>` hint itself and
@@ -66,6 +70,9 @@ This puts `claudio.exe` in `~\.local\share\claudio\`, writes `~\.local\bin\claud
 - **Arguments.** Plain startup flags (`--model`, `--effort`, `--add-dir`, …) keep the trick. With
   anything else (`-c`, `--resume`, `-p`, a prompt, subcommands) `claudio` just runs plain `claude`.
 - **Off for one run:** `CLAUDIO_OFF=1 claudio` (PowerShell: `$env:CLAUDIO_OFF=1; claudio`).
+- **Folder trust.** Trusting a folder lets its project settings (hooks, MCP servers) run, so only
+  use `claudio` in new folders whose contents you know, or set `CLAUDIO_ASK_TRUST=1`. Other
+  questions at startup (login, MCP server approval…) are shown to you as usual.
 - **Another claude:** `CLAUDIO_CLAUDE=/path/to/claude claudio`.
 - **First launch** in a new folder or window size shows a close lookalike screen; the real one is
   saved for next time. Frames live in `~/.cache/claudio` (Windows: `%LOCALAPPDATA%\claudio\cache`),
